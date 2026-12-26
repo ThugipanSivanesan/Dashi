@@ -3,118 +3,66 @@ import XCTest
 @testable import DashiCore
 
 final class PollBackoffTests: XCTestCase {
-    /// No jitter keeps the arithmetic exact; individual tests opt back in where they check jitter.
-    private func backoff(
-        base: TimeInterval = 600, min: TimeInterval = 30, max: TimeInterval = 1800,
-        jitter: Double = 0
-    ) -> PollBackoff {
-        PollBackoff(baseInterval: base, minInterval: min, maxInterval: max, jitterFraction: jitter)
+    /// Feeds each outcome sequence to a fresh backoff without jitter and checks every delay.
+    func testDelaySequences() {
+        let cases: [String: (base: TimeInterval, [(PollOutcome, TimeInterval)])] = [
+            "success and terminal use the base": (600, [(.success, 600), (.terminal, 600)]),
+            "Retry-After is floored but not capped": (
+                600,
+                [
+                    (.rateLimited(retryAfter: 120), 120), (.rateLimited(retryAfter: 5), 90),
+                    (.rateLimited(retryAfter: 0), 90), (.rateLimited(retryAfter: 3600), 3600),
+                ]
+            ),
+            "429 without Retry-After doubles up to the cap": (
+                100,
+                [100, 200, 400, 800, 1600, 1800, 1800].map { (.rateLimited(retryAfter: nil), $0) }
+            ),
+            "failure doubles from the floor up to the cap": (
+                60,
+                [90, 120, 240, 480, 960, 1800].map { (.transientFailure, $0) }
+            ),
+            "success resets the count": (
+                600,
+                [
+                    (.transientFailure, 600), (.transientFailure, 1200), (.success, 600),
+                    (.transientFailure, 600),
+                ]
+            ),
+            "base is at least 1 s": (0, [(.success, 1)]),
+        ]
+        for (name, (base, steps)) in cases {
+            var backoff = PollBackoff(baseInterval: base)
+            for (index, (outcome, expected)) in steps.enumerated() {
+                XCTAssertEqual(
+                    backoff.nextDelay(after: outcome) { 0 }, expected, "\(name), step \(index)")
+            }
+        }
     }
 
-    func testSuccessUsesBaseInterval() {
-        var b = backoff()
-        XCTAssertEqual(b.nextDelay(after: .success), 600)
-    }
-
-    func testTerminalUsesBaseInterval() {
-        var b = backoff()
-        XCTAssertEqual(b.nextDelay(after: .terminal), 600)
-    }
-
-    func testRateLimitedHonorsRetryAfter() {
-        var b = backoff()
-        XCTAssertEqual(b.nextDelay(after: .rateLimited(retryAfter: 120)), 120)
-    }
-
-    func testRetryAfterIsFlooredByMinButNotCappedByMax() {
-        var b = backoff(min: 30, max: 1800)
-        // Below the floor is raised to min...
-        XCTAssertEqual(b.nextDelay(after: .rateLimited(retryAfter: 5)), 30)
-        // ...but a long server ask is respected even past maxInterval, so we don't poll early.
-        XCTAssertEqual(b.nextDelay(after: .rateLimited(retryAfter: 3600)), 3600)
-    }
-
-    func testRateLimitedWithoutRetryAfterBacksOffExponentially() {
-        var b = backoff(base: 600, max: 5000)
-        XCTAssertEqual(b.nextDelay(after: .rateLimited(retryAfter: nil)), 600)  // 600 * 2^0
-        XCTAssertEqual(b.nextDelay(after: .rateLimited(retryAfter: nil)), 1200)  // 600 * 2^1
-        XCTAssertEqual(b.nextDelay(after: .rateLimited(retryAfter: nil)), 2400)  // 600 * 2^2
-    }
-
-    func testTransientFailureBacksOffExponentiallyAndCaps() {
-        var b = backoff(base: 600, max: 1800)
-        XCTAssertEqual(b.nextDelay(after: .transientFailure), 600)
-        XCTAssertEqual(b.nextDelay(after: .transientFailure), 1200)
-        XCTAssertEqual(b.nextDelay(after: .transientFailure), 1800)  // capped (2400 -> 1800)
-        XCTAssertEqual(b.nextDelay(after: .transientFailure), 1800)  // stays capped
-    }
-
-    func testSuccessResetsBackoff() {
-        var b = backoff(base: 600, max: 5000)
-        _ = b.nextDelay(after: .transientFailure)  // 600
-        _ = b.nextDelay(after: .transientFailure)  // 1200
-        XCTAssertEqual(b.nextDelay(after: .success), 600)
-        // Next failure starts from the base again, proving the counter reset.
-        XCTAssertEqual(b.nextDelay(after: .transientFailure), 600)
-    }
-
+    /// Adds up to 10% jitter and never subtracts it.
     func testJitterIsPositiveAndBounded() {
-        var b = backoff(base: 1000, jitter: 0.1)
-        XCTAssertEqual(b.nextDelay(after: .success, randomUnit: { 0 }), 1000)  // no jitter added
-        XCTAssertEqual(b.nextDelay(after: .success, randomUnit: { 1 }), 1100)  // full +10%
-        XCTAssertEqual(b.nextDelay(after: .success, randomUnit: { 0.5 }), 1050)  // half
+        var backoff = PollBackoff(baseInterval: 1000)
+        XCTAssertEqual(backoff.nextDelay(after: .success) { 1 }, 1100)
+        XCTAssertEqual(backoff.nextDelay(after: .success) { 0.5 }, 1050)
+        XCTAssertEqual(backoff.nextDelay(after: .rateLimited(retryAfter: 200)) { 0 }, 200)
+        XCTAssertEqual(
+            backoff.nextDelay(after: .rateLimited(retryAfter: 200)) { 1 }, 220, accuracy: 1e-9)
     }
 
-    func testJitterNeverPollsBeforeRetryAfter() {
-        var b = backoff(base: 600, jitter: 0.25)
-        // Even at the extreme jitter draw, the delay is >= the server's ask.
-        XCTAssertGreaterThanOrEqual(
-            b.nextDelay(after: .rateLimited(retryAfter: 200), randomUnit: { 0 }), 200)
-    }
-
-    func testInitClampsDegenerateBounds() {
-        // maxInterval below minInterval is raised to minInterval; jitter clamped to 0...1.
-        var b = PollBackoff(baseInterval: 100, minInterval: 90, maxInterval: 10, jitterFraction: 5)
-        // base (100) clamps to [90, 90] -> 90, then full jitter (clamped to 1.0) adds +100%.
-        XCTAssertEqual(b.nextDelay(after: .transientFailure, randomUnit: { 1 }), 180)
-    }
-}
-
-final class RetryAfterParsingTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_000_000)
-
-    private func response(retryAfter: String?) -> HTTPURLResponse {
-        var headers: [String: String] = [:]
-        if let retryAfter { headers["Retry-After"] = retryAfter }
-        return HTTPURLResponse(
-            url: URL(string: "https://api.anthropic.com/api/oauth/usage")!,
-            statusCode: 429, httpVersion: nil, headerFields: headers)!
-    }
-
-    func testParsesDeltaSeconds() {
-        XCTAssertEqual(parseRetryAfter(response(retryAfter: "90"), now: now), 90)
-    }
-
-    func testTrimsWhitespace() {
-        XCTAssertEqual(parseRetryAfter(response(retryAfter: "  42  "), now: now), 42)
-    }
-
-    func testAbsentHeaderIsNil() {
-        XCTAssertNil(parseRetryAfter(response(retryAfter: nil), now: now))
-    }
-
-    func testGarbageIsNil() {
-        XCTAssertNil(parseRetryAfter(response(retryAfter: "soon"), now: now))
-    }
-
-    func testParsesHttpDateAsDeltaFromNow() {
-        // now + 120s in the HTTP-date format.
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "GMT")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        let dateString = formatter.string(from: now.addingTimeInterval(120))
-        let parsed = parseRetryAfter(response(retryAfter: dateString), now: now)
-        XCTAssertEqual(try XCTUnwrap(parsed), 120, accuracy: 1.0)
+    /// Parses Retry-After as seconds or an HTTP date, and returns nil when it is absent or invalid.
+    func testParseRetryAfter() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let cases: [(String?, TimeInterval?)] = [
+            ("90", 90), ("  42  ", 42), ("-5", 0), (nil, nil), ("soon", nil),
+            ("Mon, 12 Jan 1970 13:48:40 GMT", 120),
+        ]
+        for (header, expected) in cases {
+            let response = HTTPURLResponse(
+                url: URL(string: "https://api.anthropic.com/api/oauth/usage")!, statusCode: 429,
+                httpVersion: nil, headerFields: header.map { ["Retry-After": $0] } ?? [:])!
+            XCTAssertEqual(
+                parseRetryAfter(response, now: now), expected, "\(String(describing: header))")
+        }
     }
 }

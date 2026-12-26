@@ -2,215 +2,203 @@ import XCTest
 
 @testable import DashiCore
 
-final class CodexSubscriptionProviderTests: XCTestCase {
-    private let epoch = Date(timeIntervalSince1970: 1_000_000)
+let providerEpoch = Date(timeIntervalSince1970: 1_000_000)
 
-    private func http(
-        _ status: Int, body: String = "", headers: [String: String]? = nil
-    ) -> HTTPTransport {
-        { _ in
-            let response = HTTPURLResponse(
-                url: URL(string: "https://chatgpt.com/backend-api/wham/usage")!,
-                statusCode: status, httpVersion: nil, headerFields: headers)!
-            return (Data(body.utf8), response)
-        }
+/// Returns the `LimitError` the provider throws, or `nil` when it returns limits.
+func currentLimitsError(_ provider: any LimitProvider) async -> LimitError? {
+    do {
+        _ = try await provider.currentLimits()
+        return nil
+    } catch {
+        return error as? LimitError ?? .requestFailed("not a LimitError: \(error)")
+    }
+}
+
+/// Describes each window as "kind title utilization reset-second".
+func windowSummary(_ limits: SubscriptionLimits) -> [String] {
+    limits.windows.map {
+        "\($0.kind) \($0.title) \($0.limit.utilization) "
+            + ($0.limit.resetsAt.map { "\(Int($0.timeIntervalSince1970))" } ?? "nil")
+    }
+}
+
+/// One provider and the request parts the shared endpoint tests expect from it.
+private struct Subject: Sendable {
+    let name: String
+    let url: URL
+    let headers: [String: String]
+    let okBody: String
+    let make:
+        @Sendable (@escaping TokenReader<Bool>, @escaping HTTPTransport, URL) -> any LimitProvider
+
+    /// Fetches once and returns the error and the requests sent.
+    func fetch(
+        status: Int = 200, headers: [String: String] = [:], body: String? = nil, url: URL? = nil,
+        read: @escaping TokenReader<Bool> = { true }, transport: HTTPTransport? = nil
+    ) async -> (LimitError?, [URLRequest]) {
+        let requests = Box<[URLRequest]>([])
+        let stub = stubTransport(
+            Script(status), body: body ?? okBody, headers: headers, requests: requests)
+        let error = await currentLimitsError(make(read, transport ?? stub, url ?? self.url))
+        return (error, requests.value)
+    }
+}
+
+private let subjects =
+    [
+        Subject(
+            name: "Claude", url: ClaudeSubscriptionProvider.defaultURL,
+            headers: ["anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json"],
+            okBody: #"{"five_hour":{"utilization":10},"seven_day":{"utilization":5}}"#,
+            make: { read, transport, url in
+                let token = ClaudeOAuthToken(accessToken: Secret("fake-token"), expiresAt: nil)
+                return ClaudeSubscriptionProvider(
+                    credentials: { try read() == true ? token : nil },
+                    transport: transport, endpoint: url, now: { providerEpoch })
+            })
+    ]
+    + ["fake-account", nil].map { (accountId: String?) in
+        Subject(
+            name: "Codex \(accountId ?? "no account")", url: CodexSubscriptionProvider.defaultURL,
+            headers: [
+                "Accept": "application/json", "User-Agent": "Dashi",
+                "ChatGPT-Account-Id": accountId,
+            ]
+            .compactMapValues { $0 },
+            okBody: codexPayload(codexWindow(10, nil, 18000), codexWindow(5, nil, 604800)),
+            make: { read, transport, url in
+                let token = CodexOAuthToken(accessToken: Secret("fake-token"), accountId: accountId)
+                return CodexSubscriptionProvider(
+                    credentials: { try read() == true ? token : nil },
+                    transport: transport, endpoint: url, now: { providerEpoch })
+            })
     }
 
-    private func provider(
-        credentials: any CodexCredentialsReading, transport: @escaping HTTPTransport
-    ) -> CodexSubscriptionProvider {
-        let epoch = epoch
-        return CodexSubscriptionProvider(
-            credentials: credentials, transport: transport, now: { epoch })
-    }
+private func codexWindow(_ percent: Double, _ reset: Int?, _ seconds: Int?) -> String {
+    #"{"used_percent":\#(percent),"reset_at":\#(reset.map(String.init) ?? "null"),"limit_window_seconds":\#(seconds.map(String.init) ?? "null")}"#
+}
 
-    private func token(accountId: String? = nil) -> CodexOAuthToken {
-        CodexOAuthToken(accessToken: Secret("t"), accountId: accountId)
-    }
+private func codexPayload(_ primary: String?, _ secondary: String?) -> String {
+    #"{"plan_type":"plus","rate_limit":{"primary_window":\#(primary ?? "null"),"secondary_window":\#(secondary ?? "null")}}"#
+}
 
-    func testDecodeUsageRoutesWindowsByHorizon() throws {
-        // reset_at is epoch seconds; the 18000s window → 5-hour slot, the 604800s window → weekly.
-        let json = """
-            {"plan_type":"pro","rate_limit":{
-              "primary_window":{"used_percent":41,"reset_at":1000900,"limit_window_seconds":18000},
-              "secondary_window":{"used_percent":12.5,"reset_at":1600000,"limit_window_seconds":604800}}}
-            """
-        let limits = try CodexSubscriptionProvider.decodeUsage(Data(json.utf8), fetchedAt: epoch)
-        let fiveHour = try XCTUnwrap(limits.fiveHour)
-        let sevenDay = try XCTUnwrap(limits.sevenDay)
-        XCTAssertEqual(fiveHour.utilization, 41)
-        XCTAssertEqual(fiveHour.resetsAt, Date(timeIntervalSince1970: 1_000_900))
-        XCTAssertEqual(sevenDay.utilization, 12.5)
-        XCTAssertEqual(sevenDay.resetsAt, Date(timeIntervalSince1970: 1_600_000))
-        XCTAssertEqual(limits.fetchedAt, epoch)
-    }
-
-    func testDecodeUsageRoutesByHorizonNotPosition() throws {
-        // The real Plus payload: the weekly window arrives as `primary_window` (604800s) and there is
-        // no 5-hour window (`secondary_window` null). Weekly usage must land in the weekly slot — not
-        // the 5-hour slot — and the unreported 5-hour slot is nil.
-        let json = """
-            {"plan_type":"plus","rate_limit":{
-              "primary_window":{"used_percent":37,"reset_at":1784558103,"limit_window_seconds":604800},
-              "secondary_window":null}}
-            """
-        let limits = try CodexSubscriptionProvider.decodeUsage(Data(json.utf8), fetchedAt: epoch)
-        XCTAssertNil(limits.fiveHour)
-        let sevenDay = try XCTUnwrap(limits.sevenDay)
-        XCTAssertEqual(sevenDay.utilization, 37)
-        XCTAssertEqual(sevenDay.resetsAt, Date(timeIntervalSince1970: 1_784_558_103))
-    }
-
-    func testDecodeUsageDropsWindowsWithoutHorizon() throws {
-        // A window with no `limit_window_seconds` can't be classified, so it is dropped.
-        let json = """
-            {"rate_limit":{"primary_window":{"used_percent":55,"reset_at":1000900}}}
-            """
-        let limits = try CodexSubscriptionProvider.decodeUsage(Data(json.utf8), fetchedAt: epoch)
-        XCTAssertNil(limits.fiveHour)
-        XCTAssertNil(limits.sevenDay)
-    }
-
-    func testDecodeUsageToleratesMissingWindows() throws {
-        // Absent rate_limit / windows are reported as nil.
-        let limits = try CodexSubscriptionProvider.decodeUsage(
-            Data(#"{"plan_type":"free"}"#.utf8), fetchedAt: epoch)
-        XCTAssertNil(limits.fiveHour)
-        XCTAssertNil(limits.sevenDay)
-    }
-
-    func testNotSignedInWhenNoToken() async {
-        let provider = provider(
-            credentials: StubCodexCredentialsReader(token: nil), transport: http(200))
-        await assertThrows(provider) { XCTAssertEqual($0, .notSignedIn) }
-    }
-
-    func testNeedsReauthOn401() async {
-        let provider = provider(
-            credentials: StubCodexCredentialsReader(token: token()), transport: http(401))
-        await assertThrows(provider) { XCTAssertEqual($0, .needsReauth) }
-    }
-
-    func testNeedsReauthOn403() async {
-        let provider = provider(
-            credentials: StubCodexCredentialsReader(token: token()), transport: http(403))
-        await assertThrows(provider) { XCTAssertEqual($0, .needsReauth) }
-    }
-
-    func testRequestFailedOnServerError() async {
-        let provider = provider(
-            credentials: StubCodexCredentialsReader(token: token()), transport: http(500))
-        await assertThrows(provider) {
-            guard case .requestFailed = $0 else { return XCTFail("expected requestFailed") }
-        }
-    }
-
-    func testRateLimitedOn429WithRetryAfter() async {
-        let provider = provider(
-            credentials: StubCodexCredentialsReader(token: token()),
-            transport: http(429, headers: ["Retry-After": "45"]))
-        await assertThrows(provider) { XCTAssertEqual($0, .rateLimited(retryAfter: 45)) }
-    }
-
-    func testRateLimitedOn429WithoutRetryAfter() async {
-        let provider = provider(
-            credentials: StubCodexCredentialsReader(token: token()), transport: http(429))
-        await assertThrows(provider) { XCTAssertEqual($0, .rateLimited(retryAfter: nil)) }
-    }
-
-    func testSuccessReturnsLimits() async throws {
-        let body = #"""
-            {"rate_limit":{"primary_window":{"used_percent":10,"reset_at":null,"limit_window_seconds":18000},
-             "secondary_window":{"used_percent":5,"reset_at":null,"limit_window_seconds":604800}}}
-            """#
-        let provider = provider(
-            credentials: StubCodexCredentialsReader(token: token()),
-            transport: http(200, body: body))
-        let limits = try await provider.currentLimits()
-        let fiveHour = try XCTUnwrap(limits.fiveHour)
-        let sevenDay = try XCTUnwrap(limits.sevenDay)
-        XCTAssertEqual(fiveHour.utilization, 10)
-        XCTAssertEqual(sevenDay.utilization, 5)
-    }
-
-    func testSendsBearerUserAgentAndAccountHeaders() async throws {
-        let captured = HeaderCapture()
-        let transport: HTTPTransport = { request in
-            await captured.set(request.allHTTPHeaderFields ?? [:])
-            let response = HTTPURLResponse(
-                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            return (Data(#"{"rate_limit":{}}"#.utf8), response)
-        }
-        _ = try await provider(
-            credentials: StubCodexCredentialsReader(
-                token: CodexOAuthToken(accessToken: Secret("secret-token"), accountId: "acct-1")),
-            transport: transport
-        ).currentLimits()
-        let headers = await captured.headers
-        XCTAssertEqual(headers["Authorization"], "Bearer secret-token")
-        XCTAssertEqual(headers["ChatGPT-Account-Id"], "acct-1")
-        XCTAssertEqual(headers["User-Agent"], "Dashi")
-    }
-
-    func testOmitsAccountHeaderWhenAbsent() async throws {
-        let captured = HeaderCapture()
-        let transport: HTTPTransport = { request in
-            await captured.set(request.allHTTPHeaderFields ?? [:])
-            let response = HTTPURLResponse(
-                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            return (Data(#"{"rate_limit":{}}"#.utf8), response)
-        }
-        _ = try await provider(
-            credentials: StubCodexCredentialsReader(token: token(accountId: nil)),
-            transport: transport
-        ).currentLimits()
-        let headers = await captured.headers
-        XCTAssertNil(headers["ChatGPT-Account-Id"])
-    }
-
-    func testRejectsNonAllowlistedEndpointBeforeSendingToken() async {
-        let epoch = epoch
-        let mustNotRun: HTTPTransport = { _ in
-            XCTFail("transport must not run for a rejected endpoint")
-            throw LimitError.notSignedIn
-        }
-        for bad in [
-            "http://chatgpt.com/backend-api/wham/usage",  // plaintext scheme
-            "https://evil.example.com/backend-api/wham/usage",  // wrong host
-        ] {
-            let provider = CodexSubscriptionProvider(
-                credentials: StubCodexCredentialsReader(token: token()),
-                transport: mustNotRun,
-                endpoint: URL(string: bad)!,
-                now: { epoch })
-            await assertThrows(provider) {
-                guard case .requestFailed = $0 else {
-                    return XCTFail("expected requestFailed for \(bad)")
-                }
+final class UsageProviderContractTests: XCTestCase {
+    /// Refuses plain HTTP, wrong and look-alike hosts before reading credentials or requesting.
+    func testRefusesUnexpectedEndpointsBeforeReadingCredentials() async throws {
+        for subject in subjects {
+            let host = try XCTUnwrap(subject.url.host)
+            for bad in [
+                "http://\(host)", "https://evil.example", "https://\(host).evil.example",
+                "https://evil\(host)", "https://\(host)@evil.example", "ftp://\(host)",
+            ] {
+                let url = try XCTUnwrap(URL(string: bad + "/usage"))
+                let (error, requests) = await subject.fetch(
+                    url: url, read: { throw LimitError.needsReauth })
+                XCTAssertEqual(
+                    error, .requestFailed("refusing to send credentials to an unexpected endpoint"),
+                    bad)
+                XCTAssertTrue(requests.isEmpty, "\(subject.name) \(bad)")
             }
         }
     }
 
-    // MARK: - Helpers
-
-    private actor HeaderCapture {
-        var headers: [String: String] = [:]
-        func set(_ value: [String: String]) { headers = value }
+    /// Sends one GET to the endpoint with the Bearer token and the provider's headers.
+    func testSendsTheExpectedRequest() async throws {
+        for subject in subjects {
+            let requests = Box<[URLRequest]>([])
+            let limits = try await subject.make(
+                { true }, stubTransport(Script(200), body: subject.okBody, requests: requests),
+                subject.url
+            ).currentLimits()
+            XCTAssertEqual(
+                windowSummary(limits), ["session 5-hour 10.0 nil", "weekly Weekly 5.0 nil"])
+            XCTAssertEqual(limits.fetchedAt, providerEpoch, subject.name)
+            let request = try XCTUnwrap(requests.value.first)
+            XCTAssertEqual(request.url, subject.url, subject.name)
+            XCTAssertEqual(
+                [request.httpMethod, "\(request.timeoutInterval)"], ["GET", "15.0"], subject.name)
+            let expected = subject.headers.merging(["Authorization": "Bearer fake-token"]) { $1 }
+            XCTAssertEqual(request.allHTTPHeaderFields, expected, subject.name)
+        }
     }
 
-    private func assertThrows(
-        _ provider: CodexSubscriptionProvider,
-        _ check: (LimitError) -> Void,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        do {
-            _ = try await provider.currentLimits()
-            XCTFail("expected throw", file: file, line: line)
-        } catch let error as LimitError {
-            check(error)
-        } catch {
-            XCTFail("unexpected error \(error)", file: file, line: line)
+    /// Maps each status code and each 429 Retry-After header to the result, with one request each.
+    func testMapsStatusCodes() async {
+        let statuses: [(Int, LimitError?)] = [
+            (200, nil), (401, .needsReauth), (403, .needsReauth), (302, .requestFailed("HTTP 302")),
+            (500, .requestFailed("HTTP 500")), (503, .requestFailed("HTTP 503")),
+        ]
+        let retryAfters: [(String?, TimeInterval?)] = [
+            ("120", 120), (" 42 ", 42), ("Mon, 12 Jan 1970 13:48:10 GMT", 90),
+            ("Thu, 01 Jan 1970 00:00:00 GMT", 0), ("-5", 0), ("soon", nil), (nil, nil),
+        ]
+        for subject in subjects {
+            for (status, expected) in statuses {
+                let (error, requests) = await subject.fetch(status: status)
+                XCTAssertEqual(error, expected, "\(subject.name) \(status)")
+                XCTAssertEqual(requests.count, 1, "\(subject.name) \(status)")
+            }
+            for (header, seconds) in retryAfters {
+                let headers = header.map { ["Retry-After": $0] } ?? [:]
+                let (error, _) = await subject.fetch(status: 429, headers: headers)
+                XCTAssertEqual(
+                    error, .rateLimited(retryAfter: seconds), "\(subject.name) \(headers)")
+            }
+        }
+    }
+
+    /// Maps transport errors, undecodable bodies, read failures and a missing token to their errors.
+    func testMapsFailures() async {
+        let timeout = URLError(.timedOut)
+        let transports: [(HTTPTransport, LimitError)] = [
+            ({ _ in throw timeout }, .requestFailed(timeout.localizedDescription)),
+            ({ _ in throw LimitError.rateLimited(retryAfter: 7) }, .rateLimited(retryAfter: 7)),
+        ]
+        let reads: [(TokenReader<Bool>, LimitError)] = [
+            ({ nil }, .notSignedIn),
+            (
+                { throw CredentialsError.keychain(-50) },
+                .requestFailed("credentials: keychain(-50)")
+            ),
+        ]
+        for subject in subjects {
+            for (transport, expected) in transports {
+                let (error, _) = await subject.fetch(transport: transport)
+                XCTAssertEqual(error, expected, subject.name)
+            }
+            for (read, expected) in reads {
+                let (error, requests) = await subject.fetch(read: read)
+                XCTAssertEqual(error, expected, subject.name)
+                XCTAssertTrue(requests.isEmpty, subject.name)
+            }
+            for body in ["not json", "[1]", #"{"rate_limit":1,"five_hour":1}"#] {
+                let (error, _) = await subject.fetch(body: body)
+                guard case .requestFailed(let message) = error, message.hasPrefix("decode: ") else {
+                    return XCTFail("\(subject.name) \(body): \(String(describing: error))")
+                }
+            }
+        }
+    }
+}
+
+final class CodexSubscriptionProviderTests: XCTestCase {
+    /// Places each window by its length, not its position, and drops a window with no length.
+    func testDecodesWindowsByLength() throws {
+        let short = codexWindow(41, 1_000_900, 18000)
+        let long = codexWindow(12.5, 1_600_000, 604800)
+        let both = ["session 5-hour 41.0 1000900", "weekly Weekly 12.5 1600000"]
+        let rows: [(json: String, windows: [String])] = [
+            (codexPayload(short, long), both), (codexPayload(long, short), both),
+            (codexPayload(long, nil), [both[1]]), (codexPayload(nil, short), [both[0]]),
+            (codexPayload(codexWindow(55, 1_000_900, nil), nil), []),
+            (#"{"rate_limit":{"primary_window":{"used_percent":55,"reset_at":1000900}}}"#, []),
+            (#"{"plan_type":"free"}"#, []),
+        ]
+        for row in rows {
+            let limits = try CodexSubscriptionProvider.decodeUsage(
+                Data(row.json.utf8), fetchedAt: providerEpoch)
+            XCTAssertEqual(windowSummary(limits), row.windows, row.json)
+            XCTAssertEqual(limits.fetchedAt, providerEpoch)
         }
     }
 }

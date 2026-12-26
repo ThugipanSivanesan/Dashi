@@ -2,35 +2,22 @@ import AppKit
 import DashiCore
 import SwiftUI
 
-/// Entry point for the Dashi menu bar app. Shows the highest 5-hour utilization at a glance and
-/// refreshes both providers on a timer.
+/// Entry point for the Dashi menu bar app.
 @main
 struct DashiApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var claudeViewModel: LimitViewModel
-    @State private var codexViewModel: LimitViewModel
-    @State private var dailyTokensViewModel: DailyTokensViewModel
+    @State private var claudeViewModel = Self.viewModel(ClaudeSubscriptionProvider(), "claude")
+    @State private var codexViewModel = Self.viewModel(CodexSubscriptionProvider(), "codex")
+    @State private var dailyTokensViewModel = DailyTokensViewModel()
     @StateObject private var updater = Updater()
-    private let sharedConsent: UserDefaultsConsentStore
 
-    init() {
-        let consent = UserDefaultsConsentStore()
-        sharedConsent = consent
-        // A category per provider so the two pollers' otherwise-identical lines stay attributable
-        // (`log show --info --predicate 'category == "claude"'`).
-        let redactor = Redactor()
-        let interval = Settings.fromEnvironment().pollInterval
-        _claudeViewModel = State(
-            initialValue: LimitViewModel(
-                provider: ClaudeSubscriptionProvider(), consent: consent,
-                log: RedactingLog(category: "claude", redactor: redactor),
-                pollInterval: interval))
-        _codexViewModel = State(
-            initialValue: LimitViewModel(
-                provider: CodexSubscriptionProvider(), consent: consent,
-                log: RedactingLog(category: "codex", redactor: redactor),
-                pollInterval: interval))
-        _dailyTokensViewModel = State(initialValue: DailyTokensViewModel())
+    /// Builds a provider's view model with its own log category.
+    private static func viewModel(
+        _ provider: any LimitProvider, _ category: String
+    ) -> LimitViewModel {
+        LimitViewModel(
+            provider: provider, consent: UserDefaultsConsentStore(),
+            log: RedactingLog(category: category), pollInterval: Settings.pollInterval())
     }
 
     var body: some Scene {
@@ -39,14 +26,12 @@ struct DashiApp: App {
                 claudeViewModel: claudeViewModel,
                 codexViewModel: codexViewModel,
                 dailyTokensViewModel: dailyTokensViewModel,
-                consent: sharedConsent,
+                consent: UserDefaultsConsentStore(),
                 updater: updater)
         } label: {
             LimitMenuBarLabel(
                 claudeViewModel: claudeViewModel, codexViewModel: codexViewModel
             )
-            // Each provider polls on its own task so one hitting a rate limit backs off
-            // independently instead of dragging the other's cadence with it.
             .task { await claudeViewModel.poll() }
             .task { await codexViewModel.poll() }
         }

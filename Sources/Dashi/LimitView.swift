@@ -2,8 +2,7 @@ import AppKit
 import DashiCore
 import SwiftUI
 
-/// Compact menu-bar readout for each provider's most immediate reported window.
-/// Shows 5-hour when present, otherwise weekly.
+/// Menu-bar readout of each provider's 5-hour window, or its weekly one when there is none.
 struct LimitMenuBarLabel: View {
     let claudeViewModel: LimitViewModel
     let codexViewModel: LimitViewModel
@@ -32,10 +31,8 @@ private struct ProviderMenuBarChip: View {
 
     var body: some View {
         HStack(spacing: 3) {
-            Text(label)
-                .font(.body)
-            Text(percentageText)
-                .monospacedDigit()
+            Text(label).font(.body)
+            Text(percentageText).monospacedDigit()
         }
         .foregroundStyle(.black)
         .opacity(isLoaded ? 1 : 0.55)
@@ -103,15 +100,15 @@ struct LimitView: View {
         }
         .padding(14)
         .frame(width: 300)
-        // Refresh past the voluntary poll spacing when the popup opens so the number you're looking
-        // at is near-live, not a cached reading up to a poll-interval old. Rapid re-opens coalesce
-        // (popupMinInterval) and a real rate limit is still honored, so opening the menu can't burst
-        // requests into a 429. The background poll stays at its gentle cadence.
-        .task {
-            await claudeViewModel.load(reason: .popupOpened)
-            await codexViewModel.load(reason: .popupOpened)
-            await dailyTokensViewModel.load()
-        }
+        .task { await refresh(.popupOpened) }
+    }
+
+    /// Loads both gauges and the daily tokens at the same time.
+    private func refresh(_ reason: FetchReason) async {
+        async let claude: Void = claudeViewModel.load(reason: reason)
+        async let codex: Void = codexViewModel.load(reason: reason)
+        async let daily: Void = dailyTokensViewModel.load()
+        _ = await (claude, codex, daily)
     }
 
     private var header: some View {
@@ -119,21 +116,13 @@ struct LimitView: View {
             Text("Usage").font(.headline)
             Spacer()
             Button {
-                Task {
-                    await claudeViewModel.load(reason: .manual)
-                    await codexViewModel.load(reason: .manual)
-                    await dailyTokensViewModel.load()
-                }
+                Task { await refresh(.manual) }
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.borderless)
             .help("Refresh")
         }
-        // Give the title row a filled, subtly raised bar so it reads as an intentional header
-        // instead of bare text floating on the popover's translucent material. `.thinMaterial` is
-        // adaptive, so the bar stays legible in both light and dark; the title keeps `.primary` and
-        // the refresh button its accent tint, both readable on the material.
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8))
@@ -159,10 +148,8 @@ struct LimitView: View {
                 Link("Learn more", destination: url).font(.caption)
             }
             Button("Enable usage gauges") {
-                Task {
-                    await claudeViewModel.grantConsent()
-                    await codexViewModel.grantConsent()
-                }
+                Task { await claudeViewModel.grantConsent() }
+                Task { await codexViewModel.grantConsent() }
             }
             .buttonStyle(.borderedProminent)
             .padding(.top, 2)
@@ -212,8 +199,7 @@ private struct DailyTokensSection: View {
         return formatTokenCount(provider.total)
     }
 
-    /// The dollar estimate, or "—" when nothing today could be priced. A trailing `+` marks a
-    /// figure that omits some usage, so it reads as a floor rather than a total.
+    /// The cost estimate, with a `+` when it omits usage, or "—" when nothing could be priced.
     private func costText(for provider: ProviderDailyTokens?) -> String {
         guard let provider, provider.costUSD > 0 || provider.isFullyPriced else { return "—" }
         return formatUSD(provider.costUSD) + (provider.isFullyPriced ? "" : "+")
@@ -260,13 +246,7 @@ private struct LimitSection: View {
             VStack {
                 ProgressView()
                 if viewModel.isRateLimited {
-                    Label(
-                        "Rate-limited — retrying in \(resetCountdown(to: viewModel.rateLimitedUntil))",
-                        systemImage: "clock.arrow.circlepath"
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                    rateLimitLabel("retrying in \(resetCountdown(to: viewModel.rateLimitedUntil))")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .center)
@@ -307,15 +287,16 @@ private struct LimitSection: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if viewModel.isRateLimited {
-                Label(
-                    "Rate-limited — showing last reading, retrying",
-                    systemImage: "clock.arrow.circlepath"
-                )
-                .font(.caption2)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
+                rateLimitLabel("showing last reading, retrying")
             }
         }
+    }
+
+    private func rateLimitLabel(_ text: String) -> some View {
+        Label("Rate-limited — \(text)", systemImage: "clock.arrow.circlepath")
+            .font(.caption2)
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func windowRow(

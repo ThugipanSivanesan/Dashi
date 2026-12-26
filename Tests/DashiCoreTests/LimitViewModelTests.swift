@@ -2,462 +2,216 @@ import XCTest
 
 @testable import DashiCore
 
-private struct StubLimitProvider: LimitProvider {
-    let result: Result<SubscriptionLimits, LimitError>
-    func currentLimits() async throws -> SubscriptionLimits { try result.get() }
+private typealias Step = Result<SubscriptionLimits, any Error>
+
+private struct ScriptedProvider: LimitProvider {
+    let script: Script<Step>
+    func currentLimits() async throws -> SubscriptionLimits { try script.next().get() }
 }
 
-/// Provider that fails the test if it's ever called — used to prove the consent gate short-circuits
-/// before the token is touched.
-private struct UnusedLimitProvider: LimitProvider {
-    func currentLimits() async throws -> SubscriptionLimits {
-        XCTFail("provider should not be called without consent")
-        throw LimitError.notSignedIn
-    }
-}
+private struct UnknownError: Error {}
 
-/// Returns a different result on each call so tests can drive success-then-failure sequences.
-/// The last element repeats once exhausted.
-private actor SequenceLimitProvider: LimitProvider {
-    private let results: [Result<SubscriptionLimits, LimitError>]
-    private var index = 0
-    init(_ results: [Result<SubscriptionLimits, LimitError>]) { self.results = results }
-    func currentLimits() async throws -> SubscriptionLimits {
-        defer { index = Swift.min(index + 1, results.count - 1) }
-        return try results[index].get()
+private func fail(_ error: LimitError) -> Step { .failure(error) }
+
+private struct FetchCase {
+    let name: String, result: Step, state: LimitState, minDelay: TimeInterval
+    init(_ name: String, _ result: Step, _ state: LimitState, _ minDelay: TimeInterval) {
+        (self.name, self.result, self.state, self.minDelay) = (name, result, state, minDelay)
     }
 }
 
-/// Like ``SequenceLimitProvider`` but counts calls, so throttle tests can assert a fetch was
-/// (or wasn't) actually made. Accessed only from the `@MainActor` tests.
-private final class CountingLimitProvider: LimitProvider, @unchecked Sendable {
-    private let results: [Result<SubscriptionLimits, LimitError>]
-    private(set) var calls = 0
-    init(_ results: [Result<SubscriptionLimits, LimitError>]) { self.results = results }
-    func currentLimits() async throws -> SubscriptionLimits {
-        defer { calls += 1 }
-        return try results[Swift.min(calls, results.count - 1)].get()
+private struct Load {
+    let wait: TimeInterval, reason: FetchReason, calls: Int
+    init(_ wait: TimeInterval, _ reason: FetchReason, _ calls: Int) {
+        (self.wait, self.reason, self.calls) = (wait, reason, calls)
     }
-}
-
-/// Consent store that counts `hasConsented()` reads. Since ``LimitViewModel/load(reason:)`` reads
-/// consent exactly once per call, the count doubles as a lap counter for ``LimitViewModel/poll()``.
-private final class CountingConsentStore: ConsentStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Bool
-    private var readCount = 0
-
-    init(_ initial: Bool = false) { value = initial }
-
-    var reads: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return readCount
-    }
-
-    func hasConsented() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        readCount += 1
-        return value
-    }
-
-    func setConsented(_ value: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        self.value = value
-    }
-}
-
-/// A hand-cranked clock so tests can advance wall-clock time and exercise the backoff window
-/// without sleeping.
-private final class MutableClock {
-    var now: Date
-    init(_ start: Date = Date(timeIntervalSince1970: 0)) { self.now = start }
 }
 
 @MainActor
 final class LimitViewModelTests: XCTestCase {
-    private func limits() -> SubscriptionLimits {
-        SubscriptionLimits(
-            fiveHour: RollingLimit(utilization: 50, resetsAt: nil),
-            sevenDay: RollingLimit(utilization: 20, resetsAt: nil),
-            fetchedAt: Date(timeIntervalSince1970: 0))
+    private let clock = Box(Date(timeIntervalSince1970: 0))
+    private let limits = SubscriptionLimits(
+        fiveHour: RollingLimit(utilization: 50, resetsAt: nil),
+        sevenDay: RollingLimit(utilization: 20, resetsAt: nil),
+        fetchedAt: Date(timeIntervalSince1970: 0))
+
+    private func model(
+        _ script: Script<Step>, consent: any ConsentStore = InMemoryConsentStore(true),
+        interval: TimeInterval = 600
+    ) -> LimitViewModel {
+        let clock = clock
+        return LimitViewModel(
+            provider: ScriptedProvider(script: script), consent: consent, pollInterval: interval,
+            now: { clock.value })
     }
 
-    /// Builds a view model with consent already granted so tests focus on load behaviour.
-    private func consented(_ result: Result<SubscriptionLimits, LimitError>) -> LimitViewModel {
-        LimitViewModel(
-            provider: StubLimitProvider(result: result), consent: InMemoryConsentStore(true))
+    private func wait(_ seconds: TimeInterval) {
+        clock.update { $0 += seconds }
     }
 
-    func testLoadedOnSuccess() async {
-        let viewModel = consented(.success(limits()))
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .loaded(limits()))
+    /// Runs poll() and records each requested sleep, throwing on lap `laps` to end the loop.
+    private func pollDelays(_ viewModel: LimitViewModel, laps: Int = 1) async -> [TimeInterval] {
+        var delays: [TimeInterval] = []
+        await viewModel.poll { delay in
+            delays.append(delay)
+            if delays.count == laps { throw CancellationError() }
+        }
+        return delays
     }
 
-    func testNotSignedIn() async {
-        let viewModel = consented(.failure(.notSignedIn))
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .notSignedIn)
+    /// Maps each provider result to a state, a next poll delay and a rate-limit deadline.
+    func testOneFetchMapsResultToStateAndDelay() async throws {
+        let cases = [
+            FetchCase("success", .success(limits), .loaded(limits), 60),
+            FetchCase("not signed in", fail(.notSignedIn), .notSignedIn, 60),
+            FetchCase("needs reauth", fail(.needsReauth), .needsReauth, 60),
+            FetchCase("keychain denied", fail(.keychainDenied), .keychainDenied, 60),
+            FetchCase("failed", fail(.requestFailed("nope")), .failed("nope"), 90),
+            FetchCase(
+                "unknown error", .failure(UnknownError()), .failed("Couldn't load usage"), 90),
+            FetchCase("cold 429", fail(.rateLimited(retryAfter: nil)), .loading, 90),
+            FetchCase("Retry-After", fail(.rateLimited(retryAfter: 3600)), .loading, 3600),
+        ]
+        for testCase in cases {
+            let (name, minDelay) = (testCase.name, testCase.minDelay)
+            let limited = testCase.state == .loading
+            let script = Script(testCase.result)
+            let viewModel = model(script, interval: 60)
+            XCTAssertNil(viewModel.rateLimitedUntil, name)
+            let delays = await pollDelays(viewModel)
+            XCTAssertEqual(script.calls, 1, name)
+            XCTAssertEqual(viewModel.state, testCase.state, name)
+            let delay = try XCTUnwrap(delays.first, name)
+            XCTAssertEqual(delay, minDelay * 1.05, accuracy: minDelay * 0.05 + 1e-9, name)
+            XCTAssertEqual(viewModel.isRateLimited, limited, name)
+            if limited {
+                XCTAssertEqual(viewModel.rateLimitedUntil, clock.value + delay, name)
+            }
+        }
     }
 
-    func testNeedsReauth() async {
-        let viewModel = consented(.failure(.needsReauth))
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .needsReauth)
+    /// Keeps the last good reading through a 429 or a failure, but not through a Keychain denial.
+    func testStaleReadingOverTemporaryErrors() async {
+        let script = Script<Step>(
+            fail(.rateLimited(retryAfter: 60)), .success(limits),
+            fail(.rateLimited(retryAfter: 60)),
+            fail(.requestFailed("down")), fail(.keychainDenied))
+        let viewModel = model(script)
+        let expected: [(LimitState, limited: Bool)] = [
+            (.loading, true), (.loaded(limits), false), (.loaded(limits), true),
+            (.loaded(limits), false), (.keychainDenied, false),
+        ]
+        for (index, (state, limited)) in expected.enumerated() {
+            await viewModel.load()
+            XCTAssertEqual(script.calls, index + 1, "step \(index)")
+            XCTAssertEqual(viewModel.state, state, "step \(index)")
+            XCTAssertEqual(viewModel.isRateLimited, limited, "step \(index)")
+            wait(3600)
+        }
     }
 
-    func testFailedSurfacesMessage() async {
-        let viewModel = consented(.failure(.requestFailed("nope")))
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .failed("nope"))
+    /// Advances the clock and loads with each reason, checking the provider call count after each.
+    func testThrottlePolicies() async {
+        let cases: [String: (Script<Step>, [Load])] = [
+            "scheduled waits out the interval, manual skips it": (
+                Script(.success(limits)),
+                [
+                    Load(0, .scheduled, 1), Load(0, .scheduled, 1), Load(0, .manual, 2),
+                    Load(700, .scheduled, 3),
+                ]
+            ),
+            "popup skips the interval but not 60 s": (
+                Script(.success(limits)),
+                [
+                    Load(0, .popupOpened, 1), Load(30, .popupOpened, 1), Load(40, .scheduled, 1),
+                    Load(0, .popupOpened, 2),
+                ]
+            ),
+            "popup waits out a rate limit": (
+                Script(fail(.rateLimited(retryAfter: 300)), .success(limits)),
+                [Load(0, .popupOpened, 1), Load(70, .popupOpened, 1), Load(300, .popupOpened, 2)]
+            ),
+            "manual waits out a rate limit for 60 s at most": (
+                Script(fail(.rateLimited(retryAfter: 600)), .success(limits)),
+                [
+                    Load(0, .manual, 1), Load(0, .manual, 1), Load(30, .manual, 1),
+                    Load(40, .scheduled, 1), Load(0, .manual, 2),
+                ]
+            ),
+            "Keychain denial stops scheduled and popup, not manual": (
+                Script(fail(.keychainDenied), .success(limits)),
+                [
+                    Load(0, .scheduled, 1), Load(2000, .scheduled, 1), Load(0, .popupOpened, 1),
+                    Load(0, .manual, 2),
+                ]
+            ),
+        ]
+        for (name, (script, loads)) in cases {
+            let viewModel = model(script)
+            for (index, step) in loads.enumerated() {
+                wait(step.wait)
+                await viewModel.load(reason: step.reason)
+                XCTAssertEqual(script.calls, step.calls, "\(name), step \(index)")
+            }
+        }
     }
 
-    func testLoadReturnsOutcome() async {
-        // Bind each awaited outcome to a local first: `await` can't appear inside XCTAssertEqual's
-        // autoclosure argument.
-        let success = await consented(.success(limits())).load()
-        XCTAssertEqual(success, .success)
-
-        let limited = await consented(.failure(.rateLimited(retryAfter: 90))).load()
-        XCTAssertEqual(limited, .rateLimited(retryAfter: 90))
-
-        let transient = await consented(.failure(.requestFailed("boom"))).load()
-        XCTAssertEqual(transient, .transientFailure)
-
-        let terminal = await consented(.failure(.notSignedIn)).load()
-        XCTAssertEqual(terminal, .terminal)
-    }
-
-    func testRateLimitedWithoutPriorDataStaysOnSpinner() async {
-        // A 429 before we've ever loaded shows the spinner (still trying), not a hard error — this
-        // is what kept the Codex gauge readable instead of flashing an error on a cold rate limit.
-        let viewModel = consented(.failure(.rateLimited(retryAfter: nil)))
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .loading)
-    }
-
-    func testRateLimitedPublishesRetryDeadlineForTheSpinnerCountdown() async throws {
-        // The cold-429 spinner renders a countdown from `rateLimitedUntil`; if a 429 didn't publish a
-        // deadline the spinner would be back to looking silently frozen with no explanation.
-        let clock = MutableClock()
-        let viewModel = LimitViewModel(
-            provider: StubLimitProvider(result: .failure(.rateLimited(retryAfter: 1200))),
-            consent: InMemoryConsentStore(true),
-            pollInterval: 600,
-            now: { clock.now })
-        XCTAssertNil(viewModel.rateLimitedUntil)
-
-        await viewModel.load()
-
-        XCTAssertEqual(viewModel.state, .loading)
-        // The server's Retry-After is honored uncapped, plus up to 10% one-sided jitter.
-        let deadline = try XCTUnwrap(viewModel.rateLimitedUntil)
-        XCTAssertGreaterThanOrEqual(deadline, clock.now.addingTimeInterval(1200))
-        XCTAssertLessThanOrEqual(deadline, clock.now.addingTimeInterval(1320))
-    }
-
-    func testIsRateLimitedReflectsServer429ThenClearsOnSuccess() async {
-        let clock = MutableClock()
-        let viewModel = LimitViewModel(
-            provider: SequenceLimitProvider([
-                .failure(.rateLimited(retryAfter: 60)),
-                .success(limits()),
-            ]),
-            consent: InMemoryConsentStore(true),
-            pollInterval: 600,
-            now: { clock.now })
-        XCTAssertFalse(viewModel.isRateLimited)
-        // A 429 turns the flag on so the UI can say "rate-limited — retrying" instead of looking frozen.
-        await viewModel.load()
-        XCTAssertTrue(viewModel.isRateLimited)
-        // Step past the backoff window; the next clean fetch clears the flag.
-        clock.now = clock.now.addingTimeInterval(3600)
-        await viewModel.load()
-        XCTAssertFalse(viewModel.isRateLimited)
-    }
-
-    func testKeepsLastGoodReadingThroughRateLimit() async {
-        let clock = MutableClock()
-        let viewModel = LimitViewModel(
-            provider: SequenceLimitProvider([
-                .success(limits()),
-                .failure(.rateLimited(retryAfter: 60)),
-            ]),
-            consent: InMemoryConsentStore(true),
-            pollInterval: 600,
-            now: { clock.now })
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .loaded(limits()))
-        // Step past the poll window so the next load actually fetches (rather than throttling).
-        clock.now = clock.now.addingTimeInterval(3600)
-        // A 429 on the next poll must not wipe the gauge — it stays on the last good reading.
-        let outcome = await viewModel.load()
-        XCTAssertEqual(outcome, .rateLimited(retryAfter: 60))
-        XCTAssertEqual(viewModel.state, .loaded(limits()))
-    }
-
-    func testKeepsLastGoodReadingThroughTransientFailure() async {
-        let clock = MutableClock()
-        let viewModel = LimitViewModel(
-            provider: SequenceLimitProvider([
-                .success(limits()),
-                .failure(.requestFailed("network down")),
-            ]),
-            consent: InMemoryConsentStore(true),
-            pollInterval: 600,
-            now: { clock.now })
-        await viewModel.load()
-        clock.now = clock.now.addingTimeInterval(3600)
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .loaded(limits()))
-    }
-
-    func testThrottleSkipsFetchInsideBackoffWindow() async {
-        let clock = MutableClock()
-        let provider = CountingLimitProvider([.success(limits())])
-        let viewModel = LimitViewModel(
-            provider: provider, consent: InMemoryConsentStore(true),
-            pollInterval: 600, now: { clock.now })
-        await viewModel.load()
-        XCTAssertEqual(provider.calls, 1)
-        // A menu-open inside the window must not fire another request — that was the 429 leak.
-        await viewModel.load()
-        XCTAssertEqual(provider.calls, 1)
-        // Once the window elapses, the next load fetches again.
-        clock.now = clock.now.addingTimeInterval(700)
-        await viewModel.load()
-        XCTAssertEqual(provider.calls, 2)
-    }
-
-    func testManualRefreshBypassesVoluntarySpacing() async {
-        let clock = MutableClock()
-        let provider = CountingLimitProvider([.success(limits()), .success(limits())])
-        let viewModel = LimitViewModel(
-            provider: provider, consent: InMemoryConsentStore(true),
-            pollInterval: 600, now: { clock.now })
-        await viewModel.load()
-        XCTAssertEqual(provider.calls, 1)
-        // Manual refresh may fetch early through our *voluntary* spacing (no rate limit in play).
-        await viewModel.load(reason: .manual)
-        XCTAssertEqual(provider.calls, 2)
-    }
-
-    func testManualRefreshHonorsRateLimitWithinCap() async {
-        let clock = MutableClock()
-        let provider = CountingLimitProvider([
-            .failure(.rateLimited(retryAfter: 300)),
-            .success(limits()),
-        ])
-        // Cap above the server's ask, so the manual button defers to the full Retry-After here.
-        let viewModel = LimitViewModel(
-            provider: provider, consent: InMemoryConsentStore(true),
-            pollInterval: 600, manualRateLimitCap: 600, now: { clock.now })
-        await viewModel.load()
-        XCTAssertEqual(provider.calls, 1)
-        // A manual refresh can't hammer us back into a 429 before Retry-After elapses.
-        await viewModel.load(reason: .manual)
-        XCTAssertEqual(provider.calls, 1)
-        // Past the server's Retry-After, a manual refresh is allowed through.
-        clock.now = clock.now.addingTimeInterval(400)
-        await viewModel.load(reason: .manual)
-        XCTAssertEqual(provider.calls, 2)
-    }
-
-    func testManualRefreshEscapesLongRateLimitAfterCap() async {
-        let clock = MutableClock()
-        let provider = CountingLimitProvider([
-            .failure(.rateLimited(retryAfter: 600)),
-            .success(limits()),
-        ])
-        // Server asks for a long 600s backoff; the manual button escapes after the 60s cap.
-        let viewModel = LimitViewModel(
-            provider: provider, consent: InMemoryConsentStore(true),
-            pollInterval: 600, manualRateLimitCap: 60, now: { clock.now })
-        await viewModel.load()  // trips the rate limit
-        XCTAssertEqual(provider.calls, 1)
-        // Within the cap, a manual refresh still defers.
-        clock.now = clock.now.addingTimeInterval(30)
-        await viewModel.load(reason: .manual)
-        XCTAssertEqual(provider.calls, 1)
-        // Now 70s in: past the cap, before Retry-After.
-        clock.now = clock.now.addingTimeInterval(40)
-        // The background poll still honors the *full* server Retry-After...
-        await viewModel.load(reason: .scheduled)
-        XCTAssertEqual(provider.calls, 1)
-        // ...but the manual button is never a dead end — it's allowed through once the cap elapses.
-        await viewModel.load(reason: .manual)
-        XCTAssertEqual(provider.calls, 2)
-    }
-
-    func testPopupOpenRefreshesPastVoluntarySpacingButCoalescesReopens() async {
-        let clock = MutableClock()
-        let provider = CountingLimitProvider([.success(limits())])
-        let viewModel = LimitViewModel(
-            provider: provider, consent: InMemoryConsentStore(true),
-            pollInterval: 600, popupMinInterval: 20, now: { clock.now })
-        await viewModel.load(reason: .popupOpened)
-        XCTAssertEqual(provider.calls, 1)
-        // A rapid re-open inside the floor coalesces — no burst of requests.
-        clock.now = clock.now.addingTimeInterval(10)
-        await viewModel.load(reason: .popupOpened)
-        XCTAssertEqual(provider.calls, 1)
-        clock.now = clock.now.addingTimeInterval(15)  // now 25s: past the 20s floor
-        // The background poll is still inside its 600s voluntary window, so it wouldn't fetch...
-        await viewModel.load(reason: .scheduled)
-        XCTAssertEqual(provider.calls, 1)
-        // ...but a popup-open bypasses that voluntary spacing to show a near-live number.
-        await viewModel.load(reason: .popupOpened)
-        XCTAssertEqual(provider.calls, 2)
-    }
-
-    func testPopupOpenHonorsRealRateLimit() async {
-        let clock = MutableClock()
-        let provider = CountingLimitProvider([
-            .failure(.rateLimited(retryAfter: 300)),
-            .success(limits()),
-        ])
-        let viewModel = LimitViewModel(
-            provider: provider, consent: InMemoryConsentStore(true),
-            pollInterval: 600, popupMinInterval: 20, now: { clock.now })
-        await viewModel.load(reason: .popupOpened)  // trips the rate limit
-        XCTAssertEqual(provider.calls, 1)
-        // Past the popup floor but inside the 429 window: a popup-open must not hammer the limit.
-        clock.now = clock.now.addingTimeInterval(25)
-        await viewModel.load(reason: .popupOpened)
-        XCTAssertEqual(provider.calls, 1)
-        // Once the server's Retry-After elapses, a popup-open fetches again. Step well past the
-        // 300s ask so the backoff's one-sided jitter (up to +10%) can't leave us still blocked.
-        clock.now = clock.now.addingTimeInterval(400)
-        await viewModel.load(reason: .popupOpened)
-        XCTAssertEqual(provider.calls, 2)
-    }
-
-    func testStartsNeedingConsentWhenNotGranted() {
-        let viewModel = LimitViewModel(
-            provider: UnusedLimitProvider(), consent: InMemoryConsentStore(false))
-        XCTAssertEqual(viewModel.state, .needsConsent)
-    }
-
-    func testLoadDoesNotTouchProviderWithoutConsent() async {
-        let viewModel = LimitViewModel(
-            provider: UnusedLimitProvider(), consent: InMemoryConsentStore(false))
-        await viewModel.load()
-        XCTAssertEqual(viewModel.state, .needsConsent)
-    }
-
-    func testGrantConsentPersistsAndLoads() async {
+    /// Blocks every fetch reason without consent, then loads at once when consent is granted.
+    func testConsentGate() async {
         let store = InMemoryConsentStore(false)
-        let viewModel = LimitViewModel(
-            provider: StubLimitProvider(result: .success(limits())), consent: store)
+        let script = Script<Step>(.success(limits))
+        let viewModel = model(script, consent: store)
+        XCTAssertEqual(viewModel.state, .needsConsent)
+        for reason in [FetchReason.scheduled, .popupOpened, .manual] {
+            await viewModel.load(reason: reason)
+            XCTAssertEqual(viewModel.state, .needsConsent, "\(reason)")
+        }
+        XCTAssertEqual(script.calls, 0)
+        wait(1)
         await viewModel.grantConsent()
         XCTAssertTrue(store.hasConsented())
-        XCTAssertEqual(viewModel.state, .loaded(limits()))
+        XCTAssertEqual(script.calls, 1)
+        XCTAssertEqual(viewModel.state, .loaded(limits))
     }
 
-    /// ``LimitViewModel/poll()`` must sleep between laps while the consent prompt goes unanswered.
-    /// The consent guard used to return before the line that advances `nextAllowedFetch`, so it kept
-    /// its `.distantPast` initial value, every computed sleep was zero-length, and the loop pinned
-    /// the main actor at tens of thousands of laps a second for as long as consent was outstanding.
-    ///
-    /// Wall-clock rather than the hand-cranked clock on purpose: the defect is that `poll()` does not
-    /// suspend, which only real time can observe.
-    func testPollSleepsWhileConsentIsOutstanding() async throws {
-        let consent = CountingConsentStore(false)
-        let viewModel = LimitViewModel(
-            provider: UnusedLimitProvider(), consent: consent, pollInterval: 600)
-        // The initializer reads consent once to choose the starting state; discount that.
-        let readsBeforePolling = consent.reads
-
-        let poller = Task { await viewModel.poll() }
-        try await Task.sleep(for: .milliseconds(200))
-        poller.cancel()
-        await poller.value
-
-        // Correct behaviour is a single lap, then a ~600s sleep. There is no ambiguous middle
-        // ground: with the busy-spin this counter lands in the tens of thousands.
-        let laps = consent.reads - readsBeforePolling
-        XCTAssertLessThanOrEqual(laps, 2, "poll() ran \(laps) laps in 200ms instead of sleeping")
-        // The fail-closed guarantee has to survive the fix: still gated, provider never touched
-        // (``UnusedLimitProvider`` fails the test if it is).
+    /// Polls without consent, expecting a full-interval sleep per lap and no provider call.
+    func testPollSleepsWhileConsentIsOutstanding() async {
+        let script = Script<Step>(.success(limits))
+        let viewModel = model(script, consent: InMemoryConsentStore(false))
+        let delays = await pollDelays(viewModel, laps: 2)
+        XCTAssertTrue(delays.count == 2 && delays.allSatisfy((600...660).contains), "\(delays)")
+        XCTAssertEqual(script.calls, 0)
         XCTAssertEqual(viewModel.state, .needsConsent)
     }
-
-    /// Advancing the window on the consent path must not make the "Enable usage gauges" button feel
-    /// dead. Granting consent is a direct user action, so it fetches immediately instead of waiting
-    /// out the window that the preceding consent-gated poll just set — otherwise the prompt would
-    /// stay on screen for a full poll interval after the click.
-    func testGrantConsentLoadsImmediatelyAfterAConsentGatedPoll() async {
-        let clock = MutableClock()
-        let store = InMemoryConsentStore(false)
-        let provider = CountingLimitProvider([.success(limits())])
-        let viewModel = LimitViewModel(
-            provider: provider, consent: store, pollInterval: 600, now: { clock.now })
-        // What the poll loop does at launch while the prompt is unanswered.
-        await viewModel.load(reason: .scheduled)
-        XCTAssertEqual(provider.calls, 0)
-        // The user clicks Enable a second later — deep inside that 600s window.
-        clock.now = clock.now.addingTimeInterval(1)
-        await viewModel.grantConsent()
-        XCTAssertEqual(provider.calls, 1)
-        XCTAssertEqual(viewModel.state, .loaded(limits()))
-    }
 }
 
-final class ResetCountdownTests: XCTestCase {
+final class ResetFormatTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_000_000)
 
-    func testHoursAndMinutes() {
-        XCTAssertEqual(
-            resetCountdown(to: now.addingTimeInterval(2 * 3600 + 13 * 60), now: now), "2h 13m")
+    /// Formats countdowns for hours, minutes, the past and an unknown reset.
+    func testResetCountdown() {
+        let cases: [(TimeInterval?, String)] = [
+            (2 * 3600 + 13 * 60, "2h 13m"), (47 * 60, "47m"), (-60, "now"), (nil, "—"),
+        ]
+        for (offset, expected) in cases {
+            let resetsAt = offset.map(now.addingTimeInterval)
+            XCTAssertEqual(
+                resetCountdown(to: resetsAt, now: now), expected, "\(String(describing: offset))")
+        }
     }
 
-    func testMinutesOnly() {
-        XCTAssertEqual(resetCountdown(to: now.addingTimeInterval(47 * 60), now: now), "47m")
-    }
-
-    func testPastIsNow() {
-        XCTAssertEqual(resetCountdown(to: now.addingTimeInterval(-60), now: now), "now")
-    }
-
-    func testNilIsDash() {
-        XCTAssertEqual(resetCountdown(to: nil, now: now), "—")
-    }
-}
-
-final class ResetDayTimeTests: XCTestCase {
-    // Pin to UTC so today/tomorrow day arithmetic is deterministic regardless of the host timezone.
-    private let calendar: Calendar = {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "UTC")!
-        return cal
-    }()
-    // 1970-01-12 13:46:40 UTC — mid-day, so ±a few hours stays inside the same UTC day.
-    private let now = Date(timeIntervalSince1970: 1_000_000)
-
-    func testNilIsDash() {
+    /// Formats a reset as today, tomorrow, a weekday, or a dash when unknown.
+    func testResetDayTime() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let format = { (offset: TimeInterval) in
+            resetDayTime(to: self.now.addingTimeInterval(offset), now: self.now, calendar: calendar)
+        }
         XCTAssertEqual(resetDayTime(to: nil, now: now, calendar: calendar), "—")
-    }
-
-    func testLaterTodayIsToday() {
-        let result = resetDayTime(
-            to: now.addingTimeInterval(3 * 3600), now: now, calendar: calendar)
-        XCTAssertTrue(result.hasPrefix("today at "), result)
-    }
-
-    func testTomorrow() {
-        let result = resetDayTime(
-            to: now.addingTimeInterval(28 * 3600), now: now, calendar: calendar)
-        XCTAssertTrue(result.hasPrefix("tomorrow at "), result)
-    }
-
-    func testSeveralDaysOutShowsWeekday() {
-        let result = resetDayTime(
-            to: now.addingTimeInterval(4 * 24 * 3600), now: now, calendar: calendar)
-        XCTAssertFalse(result.hasPrefix("today"), result)
-        XCTAssertFalse(result.hasPrefix("tomorrow"), result)
-        XCTAssertTrue(result.contains(" at "), result)
+        XCTAssertTrue(format(3 * 3600).hasPrefix("today at "), format(3 * 3600))
+        XCTAssertTrue(format(28 * 3600).hasPrefix("tomorrow at "), format(28 * 3600))
+        let weekday = format(4 * 24 * 3600)
+        XCTAssertFalse(weekday.hasPrefix("today") || weekday.hasPrefix("tomorrow"), weekday)
+        XCTAssertTrue(weekday.contains(" at "), weekday)
     }
 }
