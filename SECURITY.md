@@ -57,9 +57,8 @@ public disclosure.
 ## Defense-in-depth
 
 - Secrets are wrapped in a non-printing `Secret` type whose `description`/`debugDescription` render
-  as `***`, so a token can't reach a log line or string interpolation by accident. Dashi does **no
-  logging in production today**; a seeded `RedactingLog`/`Redactor` façade is provided to scrub any
-  logging added later and must be installed at startup before the first log call is introduced.
+  as `***`, so a token can't reach a log line or string interpolation by accident. Every log
+  message goes through `RedactingLog`, which masks secret-shaped text before it is written.
 - `.env` is for **non-secret config only**; Dashi never writes secrets to files. `.gitignore`
   excludes `.env`, `*.key`, `*.pem`, and `secrets/`.
 - `gitleaks` runs in pre-commit **and** CI; CI checks the pinned Sparkle revision against OSV

@@ -2,266 +2,187 @@ import XCTest
 
 @testable import DashiCore
 
-final class DailyTokenSourceTests: XCTestCase {
-    // A fixed "now"; timestamps are derived from it so "same local day" never straddles a boundary.
-    private let now = Date(timeIntervalSince1970: 1_700_000_000)
-    private let calendar = Calendar.current
+/// Writes session logs and scans them with a fixed clock and calendar.
+class TokenLogTestCase: XCTestCase {
+    let now = Date(timeIntervalSince1970: 1_700_000_000)  // 2023-11-14T22:13:20Z
+    let oneTurn = ProviderDailyTokens(inputTokens: 10, outputTokens: 3, unpricedTokens: 13)
+    let twoTurns = ProviderDailyTokens(inputTokens: 20, outputTokens: 6, unpricedTokens: 26)
 
-    private let iso: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
+    struct Scan {
+        var files: [String: Data] = [:]
+        var codex = false
+        var prepare: (URL) throws -> Void = { _ in }
+    }
 
-    private func stamp(_ date: Date) -> String { iso.string(from: date) }
-    private var today: String { stamp(now) }
-    private var otherDay: String { stamp(now.addingTimeInterval(-26 * 3600)) }
+    func stamp(_ offset: Double = 0) -> String { now.addingTimeInterval(offset).ISO8601Format() }
 
-    // MARK: - formatTokenCount
+    func claude(
+        _ time: String? = nil, id: String? = "a", model: String? = nil,
+        usage: String = #""input_tokens":10,"output_tokens":3"#
+    ) -> String {
+        let requestID = id.map { #""requestId":"r-\#($0)","# } ?? ""
+        let messageID = id.map { #""id":"m-\#($0)","# } ?? ""
+        let model = model.map { #""model":"\#($0)","# } ?? ""
+        return #"{"type":"assistant","timestamp":"\#(time ?? stamp())",\#(requestID)"message":{"#
+            + #"\#(messageID)\#(model)"usage":{\#(usage)}}}"#
+    }
 
+    func codex(_ input: Int, _ cached: Int, _ output: Int, at time: String? = nil) -> String {
+        #"{"timestamp":"\#(time ?? stamp())","payload":{"type":"token_count","info":"#
+            + #"{"last_token_usage":{"input_tokens":\#(input),"cached_input_tokens":\#(cached),"#
+            + #""output_tokens":\#(output)}}}}"#
+    }
+
+    func jsonl(_ lines: [String], separator: String = "\n", terminator: String = "\n") -> Data {
+        Data((lines.joined(separator: separator) + terminator).utf8)
+    }
+
+    func files(_ contents: Data...) -> [String: Data] {
+        Dictionary(uniqueKeysWithValues: contents.enumerated().map { ("\($0)/s.jsonl", $1) })
+    }
+
+    func claudeFile(_ lines: String...) -> Scan { Scan(files: files(jsonl(lines))) }
+
+    func codexFile(_ lines: String...) -> Scan { Scan(files: files(jsonl(lines)), codex: true) }
+
+    func total(_ scan: Scan, timeZone: TimeZone = .gmt) throws -> ProviderDailyTokens? {
+        try withTemporaryDirectory { root in
+            for (path, data) in scan.files {
+                let url = root.appendingPathComponent(path)
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url)
+            }
+            try scan.prepare(root)
+            var source = scan.codex ? TokenLog.codex(directory: root) : .claude(directory: root)
+            source.now = { [now] in now }
+            source.calendar = Calendar(identifier: .gregorian)
+            source.calendar.timeZone = timeZone
+            return source.tokensToday()
+        }
+    }
+
+    func assertTotals(_ cases: KeyValuePairs<String, (Scan, ProviderDailyTokens?)>) throws {
+        for (name, (scan, expected)) in cases {
+            XCTAssertEqual(try total(scan), expected, name)
+        }
+    }
+}
+
+final class DailyTokenSourceTests: TokenLogTestCase {
     func testFormatTokenCount() {
-        XCTAssertEqual(formatTokenCount(0), "0")
-        XCTAssertEqual(formatTokenCount(823), "823")
-        XCTAssertEqual(formatTokenCount(5_600), "5.6K")
-        XCTAssertEqual(formatTokenCount(12_340), "12.3K")
-        XCTAssertEqual(formatTokenCount(340_000), "340K")
-        XCTAssertEqual(formatTokenCount(1_200_000), "1.2M")
-        XCTAssertEqual(formatTokenCount(1_000_000), "1M")
-        XCTAssertEqual(formatTokenCount(3_400_000_000), "3.4B")
-    }
-
-    /// Counts just under a unit boundary must promote rather than print a four-digit figure: the
-    /// unit is picked from the *rounded* value, so 999_950 is `1M`, not `1000K`.
-    func testFormatTokenCountPromotesWhenRoundingCrossesAUnit() {
-        XCTAssertEqual(formatTokenCount(999_950), "1M")
-        XCTAssertEqual(formatTokenCount(999_999), "1M")
-        XCTAssertEqual(formatTokenCount(999_999_500), "1B")
-        // Just below each promotion point the smaller unit is still the right one.
-        XCTAssertEqual(formatTokenCount(999_949), "999.9K")
-        XCTAssertEqual(formatTokenCount(999_949_999), "999.9M")
-        // The sign is re-attached after promotion, not lost in the new branch.
-        XCTAssertEqual(formatTokenCount(-999_950), "-1M")
-        // `B` is the largest unit there is, so at the top of the range four digits are correct —
-        // the promotion loop must not try to escape past it. Both counts reach a mantissa of 1000,
-        // but only 999_999_949_999 gets there by rounding; 1_000_000_000_000 divides exactly.
-        XCTAssertEqual(formatTokenCount(1_000_000_000_000), "1000B")
-        XCTAssertEqual(formatTokenCount(999_999_949_999), "1000B")
-        // A promotion into the largest unit keeps the sign as well.
-        XCTAssertEqual(formatTokenCount(-999_999_500), "-1B")
-    }
-
-    func testFormatTokenCountHandlesTheMostNegativeCount() {
-        XCTAssertEqual(formatTokenCount(Int.min), formatTokenCount(Int.min + 1))
-        XCTAssertEqual(formatTokenCount(Int.min), "-9223372036.9B")
-    }
-
-    // MARK: - Claude aggregation
-
-    func testClaudeAggregatesTodaySplitByCategory() {
-        let line = """
-            {"type":"assistant","timestamp":"\(today)","requestId":"r1","message":{"id":"m1",\
-            "usage":{"input_tokens":100,"output_tokens":20,\
-            "cache_creation_input_tokens":5,"cache_read_input_tokens":7}}}
-            """
-        var seen = Set<String>()
-        let total = ClaudeDailyTokenSource.aggregate(
-            lines: [Substring(line)], now: now, calendar: calendar, seen: &seen)
-        XCTAssertEqual(total.inputTokens, 100)
-        XCTAssertEqual(total.outputTokens, 20)
-        XCTAssertEqual(total.cacheCreationTokens, 5)
-        XCTAssertEqual(total.cacheReadTokens, 7)
-        XCTAssertEqual(total.total, 132)
-    }
-
-    func testClaudeIgnoresOtherDaysAndNonUsageLines() {
-        let lines = [
-            // yesterday — excluded by timestamp
-            """
-            {"type":"assistant","timestamp":"\(otherDay)","requestId":"r0","message":{"id":"m0",\
-            "usage":{"input_tokens":999,"output_tokens":999}}}
-            """,
-            // a user turn — no usage block
-            #"{"type":"user","timestamp":"\#(today)","message":{"role":"user"}}"#,
-            // today — counted
-            """
-            {"type":"assistant","timestamp":"\(today)","requestId":"r1","message":{"id":"m1",\
-            "usage":{"input_tokens":10,"output_tokens":3}}}
-            """,
+        let cases: [(Int, String)] = [
+            (0, "0"), (823, "823"), (5_600, "5.6K"), (12_340, "12.3K"), (340_000, "340K"),
+            (1_000_000, "1M"), (1_200_000, "1.2M"), (3_400_000_000, "3.4B"),
+            (999_949, "999.9K"), (999_950, "1M"), (999_999, "1M"), (999_949_999, "999.9M"),
+            (999_999_500, "1B"), (-999_950, "-1M"), (-999_999_500, "-1B"),
+            (999_999_949_999, "1000B"), (1_000_000_000_000, "1000B"),
+            (Int.min, "-9223372036.9B"), (Int.min + 1, "-9223372036.9B"),
         ]
-        var seen = Set<String>()
-        let total = ClaudeDailyTokenSource.aggregate(
-            lines: lines.map { Substring($0) }, now: now, calendar: calendar, seen: &seen)
-        XCTAssertEqual(total.total, 13)
+        for (count, expected) in cases {
+            XCTAssertEqual(formatTokenCount(count), expected, "\(count)")
+        }
     }
 
-    func testClaudeDedupesRepeatedTurnsAcrossCalls() {
-        let line = """
-            {"type":"assistant","timestamp":"\(today)","requestId":"r1","message":{"id":"m1",\
-            "usage":{"input_tokens":10,"output_tokens":3}}}
-            """
-        var seen = Set<String>()
-        let first = ClaudeDailyTokenSource.aggregate(
-            lines: [Substring(line)], now: now, calendar: calendar, seen: &seen)
-        // Same turn seen again (e.g. a branched transcript) must not be double-counted.
-        let second = ClaudeDailyTokenSource.aggregate(
-            lines: [Substring(line)], now: now, calendar: calendar, seen: &seen)
-        XCTAssertEqual(first.total, 13)
-        XCTAssertEqual(second.total, 0)
+    func testLinesWithinOneFile() throws {
+        let (line, other, noID) = (claude(), claude(id: "b"), claude(id: nil))
+        var invalidUTF8 = jsonl([claude(id: "x", model: "BAD"), line])
+        invalidUTF8.replace(Data("BAD".utf8), with: [0xFF, 0xFE, 0xFD])
+        let doubleMarker = line.replacing(
+            #"{"type""#, with: #"{"toolUseResult":{"usage":{"input_tokens":99}},"type""#)
+        let category =
+            #""input_tokens":100,"output_tokens":20,"#
+            + #""cache_creation_input_tokens":5,"cache_read_input_tokens":7"#
+        let crlf = jsonl([line, other], separator: "\r\n", terminator: "\r\n")
+        let unterminated = jsonl([line, other], terminator: "")
+        let otherType =
+            #"{"timestamp":"\#(stamp())","payload":{"type":"event_msg","#
+            + #""note":"token_count","info":{"last_token_usage":{"input_tokens":9}}}}"#
+        try assertTotals([
+            "split by category": (
+                claudeFile(claude(usage: category)),
+                ProviderDailyTokens(
+                    inputTokens: 100, outputTokens: 20, cacheCreationTokens: 5,
+                    cacheReadTokens: 7, unpricedTokens: 132)
+            ),
+            "other day and user line ignored": (
+                claudeFile(
+                    claude(stamp(-26 * 3600)), #"{"type":"user","timestamp":"\#(stamp())"}"#, other),
+                oneTurn
+            ),
+            "same id deduped": (claudeFile(line, line), oneTurn),
+            "no id not deduped": (claudeFile(noID, noID), twoTurns),
+            "malformed skipped": (claudeFile(#"{"usage": oops"#, line), oneTurn),
+            "no trailing newline": (Scan(files: files(unterminated)), twoTurns),
+            "CRLF line ends": (Scan(files: files(crlf)), twoTurns),
+            "invalid UTF-8 skipped": (Scan(files: files(invalidUTF8)), oneTurn),
+            "marker twice counted once": (claudeFile(doubleMarker), oneTurn),
+            "codex cached split from input": (
+                codexFile(codex(13_090, 10_112, 385)),
+                ProviderDailyTokens(
+                    inputTokens: 2_978, outputTokens: 385, cacheReadTokens: 10_112,
+                    unpricedTokens: 13_475)
+            ),
+            "codex non-token_count and other day ignored": (
+                codexFile(otherType, codex(500, 0, 50, at: stamp(-26 * 3600)), codex(40, 0, 10)),
+                ProviderDailyTokens(inputTokens: 40, outputTokens: 10, unpricedTokens: 50)
+            ),
+        ])
     }
 
-    // MARK: - Codex aggregation
-
-    func testCodexAggregatesTodaySplittingCachedInput() {
-        let line = """
-            {"timestamp":"\(today)","payload":{"type":"token_count","info":{"last_token_usage":\
-            {"input_tokens":13090,"cached_input_tokens":10112,"output_tokens":385,\
-            "reasoning_output_tokens":198,"total_tokens":13475}}}}
-            """
-        var seen = Set<String>()
-        let total = CodexDailyTokenSource.aggregate(
-            lines: [Substring(line)], now: now, calendar: calendar, seen: &seen)
-        XCTAssertEqual(total.inputTokens, 2978)  // 13090 − 10112 cached
-        XCTAssertEqual(total.cacheReadTokens, 10112)
-        XCTAssertEqual(total.outputTokens, 385)
-        XCTAssertEqual(total.cacheCreationTokens, 0)
-        XCTAssertEqual(total.total, 13475)  // matches Codex's own total_tokens
-    }
-
-    func testCodexIgnoresNonTokenCountAndOtherDays() {
-        let lines = [
-            #"{"timestamp":"\#(today)","payload":{"type":"event_msg"}}"#,
-            """
-            {"timestamp":"\(otherDay)","payload":{"type":"token_count","info":{"last_token_usage":\
-            {"input_tokens":500,"cached_input_tokens":0,"output_tokens":50}}}}
-            """,
-            """
-            {"timestamp":"\(today)","payload":{"type":"token_count","info":{"last_token_usage":\
-            {"input_tokens":40,"cached_input_tokens":0,"output_tokens":10}}}}
-            """,
+    func testLocalDayBoundariesFollowTheCalendarTimeZone() throws {
+        let cases: KeyValuePairs<String, [String: Bool]> = [
+            "UTC": [
+                "2023-11-13T23:59:59.999Z": false, "2023-11-14T00:00:00Z": true,
+                "2023-11-14T23:59:59Z": true, "2023-11-15T00:00:00Z": false,
+            ],
+            "Asia/Tokyo": [
+                "2023-11-14T14:59:59Z": false, "2023-11-14T15:00:00Z": true,
+                "2023-11-15T07:00:00+09:00": true, "2023-11-15T15:00:00.000Z": false,
+            ],
+            "America/Los_Angeles": [
+                "2023-11-14T07:59:59Z": false, "2023-11-14T08:00:00Z": true,
+                "2023-11-15T07:59:59Z": true, "2023-11-15T08:00:00Z": false,
+            ],
         ]
-        var seen = Set<String>()
-        let total = CodexDailyTokenSource.aggregate(
-            lines: lines.map { Substring($0) }, now: now, calendar: calendar, seen: &seen)
-        XCTAssertEqual(total.total, 50)
-    }
-
-    // MARK: - File walking
-
-    func testClaudeSourceReadsRecentFilesAndSkipsMissingDir() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("claude-\(UUID().uuidString)")
-        let fixedNow = now
-        let source = ClaudeDailyTokenSource(
-            projectsDirectory: root, now: { fixedNow }, calendar: calendar)
-
-        // Missing directory → unavailable (nil), distinct from zero.
-        XCTAssertNil(source.tokensToday())
-
-        let project = root.appendingPathComponent("some-project")
-        try FileManager.default.createDirectory(
-            at: project, withIntermediateDirectories: true)
-        let line = """
-            {"type":"assistant","timestamp":"\(today)","requestId":"r1","message":{"id":"m1",\
-            "usage":{"input_tokens":100,"output_tokens":20}}}
-            """
-        try Data((line + "\n").utf8)
-            .write(to: project.appendingPathComponent("session.jsonl"))
-
-        // No `message.model` on this line, so the tokens count toward the day but can't be priced.
-        XCTAssertEqual(
-            source.tokensToday(),
-            ProviderDailyTokens(inputTokens: 100, outputTokens: 20, unpricedTokens: 120))
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    }
-
-    func testClaudeSourceSkipsFilesNotModifiedToday() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("claude-\(UUID().uuidString)")
-        let project = root.appendingPathComponent("proj")
-        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
-        let file = project.appendingPathComponent("old.jsonl")
-        let line = """
-            {"type":"assistant","timestamp":"\(today)","requestId":"r1","message":{"id":"m1",\
-            "usage":{"input_tokens":100,"output_tokens":20}}}
-            """
-        try Data((line + "\n").utf8).write(to: file)
-        // Backdate the file: even though its line is timestamped "today", an old mtime means it can't
-        // contain today's data, so the scan skips it.
-        try FileManager.default.setAttributes(
-            [.modificationDate: now.addingTimeInterval(-3 * 24 * 3600)], ofItemAtPath: file.path)
-
-        let fixedNow = now
-        let source = ClaudeDailyTokenSource(
-            projectsDirectory: root, now: { fixedNow }, calendar: calendar)
-        XCTAssertEqual(source.tokensToday(), .zero)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    }
-
-    /// Sums two Claude transcripts in separate project directories into one day's total.
-    func testClaudeSourceSumsTokensAcrossFiles() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("claude-\(UUID().uuidString)")
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-
-        for (project, id, input, output) in [("alpha", "a", 100, 20), ("beta", "b", 7, 3)] {
-            let directory = root.appendingPathComponent(project)
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true)
-            let line = """
-                {"type":"assistant","timestamp":"\(today)","requestId":"r-\(id)",\
-                "message":{"id":"m-\(id)","usage":{"input_tokens":\(input),\
-                "output_tokens":\(output)}}}
-                """
-            try Data((line + "\n").utf8)
-                .write(to: directory.appendingPathComponent("session.jsonl"))
+        for (zone, times) in cases {
+            for (time, counted) in times {
+                let timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+                let total = try total(claudeFile(claude(time)), timeZone: timeZone)
+                XCTAssertEqual(total, counted ? oneTurn : .init(), "\(zone) \(time)")
+            }
         }
-
-        let fixedNow = now
-        let source = ClaudeDailyTokenSource(
-            projectsDirectory: root, now: { fixedNow }, calendar: calendar)
-        XCTAssertEqual(
-            source.tokensToday(),
-            ProviderDailyTokens(inputTokens: 107, outputTokens: 23, unpricedTokens: 130))
     }
 
-    /// Sums two Codex rollouts in separate session directories into one day's total.
-    func testCodexSourceSumsTokensAcrossFiles() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("codex-\(UUID().uuidString)")
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-
-        let later = stamp(now.addingTimeInterval(60))
-        for (session, time, input, cached, output) in [
-            ("session-a", today, 100, 0, 20), ("session-b", later, 40, 10, 5),
-        ] {
-            let directory = root.appendingPathComponent(session)
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true)
-            let line = """
-                {"timestamp":"\(time)","payload":{"type":"token_count","info":\
-                {"last_token_usage":{"input_tokens":\(input),"cached_input_tokens":\(cached),\
-                "output_tokens":\(output)}}}}
-                """
-            try Data((line + "\n").utf8)
-                .write(to: directory.appendingPathComponent("rollout.jsonl"))
+    func testFileSelection() throws {
+        let line = jsonl([claude()])
+        func change(_ body: @escaping (URL) throws -> Void) -> Scan {
+            Scan(files: files(line)) { try body($0.appendingPathComponent("0/s.jsonl")) }
         }
-
-        let fixedNow = now
-        let source = CodexDailyTokenSource(
-            sessionsDirectory: root, now: { fixedNow }, calendar: calendar)
-        XCTAssertEqual(
-            source.tokensToday(),
-            ProviderDailyTokens(
-                inputTokens: 130, outputTokens: 25, cacheReadTokens: 10, unpricedTokens: 165))
-    }
-
-    /// Returns nil, not a zeroed total, when the Codex sessions root does not exist.
-    func testCodexSourceReportsMissingDirectoryAsUnavailable() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("codex-\(UUID().uuidString)")
-        let fixedNow = now
-        let source = CodexDailyTokenSource(
-            sessionsDirectory: root, now: { fixedNow }, calendar: calendar)
-        XCTAssertNil(source.tokensToday())
+        func resize(_ size: Int) -> Scan {
+            change { try FileHandle(forWritingTo: $0).truncate(atOffset: UInt64(size)) }
+        }
+        let backdate = change { [now] file in
+            try FileManager.default.setAttributes(
+                [.modificationDate: now - 3 * 86_400], ofItemAtPath: file.path)
+        }
+        let remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+        let (turnA, turnB) = (jsonl([claude(id: "a")]), jsonl([claude(id: "b")]))
+        let (codexA, codexB) = (jsonl([codex(1, 0, 2)]), jsonl([codex(1, 0, 2, at: stamp(60))]))
+        try assertTotals([
+            "summed and deduped across files": (Scan(files: files(turnA, turnB, turnA)), twoTurns),
+            "non-jsonl skipped": (Scan(files: ["p/s.json": line, "p/s.txt": line]), .init()),
+            "old mtime skipped": (backdate, .init()),
+            "64 MiB read": (resize(TokenLog.maxFileBytes), oneTurn),
+            "over 64 MiB skipped": (resize(TokenLog.maxFileBytes + 1), .init()),
+            "codex summed and deduped across files": (
+                Scan(files: files(codexA, codexB, codexA), codex: true),
+                ProviderDailyTokens(inputTokens: 2, outputTokens: 4, unpricedTokens: 6)
+            ),
+            "claude missing directory": (Scan(prepare: remove), nil),
+            "codex missing directory": (Scan(codex: true, prepare: remove), nil),
+            "claude empty directory": (Scan(), .init()),
+            "codex empty directory": (Scan(codex: true), .init()),
+        ])
     }
 }

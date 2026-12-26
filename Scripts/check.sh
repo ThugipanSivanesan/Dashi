@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Single local gate: format-lint, swiftlint, build, test, and a coverage report. Mirrors the CI
-# `test` job.
+# Single gate, run locally and by the CI `test` job: format-lint, swiftlint, build, test, coverage.
 set -euo pipefail
 
 # `swift test` needs XCTest, which ships with full Xcode rather than the Command Line Tools.
@@ -21,18 +20,17 @@ else
     echo "SKIPPED: swiftlint not installed (brew install swiftlint). CI still runs it."
 fi
 
-echo "==> swift build"
-swift build
-
-echo "==> swift test"
+echo "==> swift test (builds every target)"
 swift test --enable-code-coverage
 
-echo "==> coverage report"
-# Report-only: no threshold gates this script. The number covers DashiCore alone, since
-# Sources/Dashi is an executable target and is not linked into the test bundle.
+echo "==> coverage report (DashiCore only, no threshold)"
 BIN="$(swift build --show-bin-path)"
-xcrun llvm-cov report \
-    "$BIN/DashiPackageTests.xctest/Contents/MacOS/DashiPackageTests" \
+# The bundle is named after the package or after the test target, depending on the toolchain.
+for NAME in DashiCoreTests DashiPackageTests; do
+    TESTS="$BIN/$NAME.xctest/Contents/MacOS/$NAME"
+    [ -f "$TESTS" ] && break
+done
+xcrun llvm-cov report "$TESTS" \
     -instr-profile "$BIN/codecov/default.profdata" \
     -ignore-filename-regex='.build|Tests/'
 

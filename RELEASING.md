@@ -179,14 +179,9 @@ One-time setup (requires a signed + notarized release flow, so pair it with Opti
 
 ## Homebrew cask
 
-[`Casks/dashi.rb`](Casks/dashi.rb) is a cask template. To offer `brew install --cask dashi`:
-
-1. Create a tap repo (e.g. `ThugipanSivanesan/homebrew-tap`).
-2. On each release, update `version` + `sha256` (`shasum -a 256 dist/Dashi-<version>.zip`) in the
-   cask and copy it into the tap's `Casks/` directory.
-3. Users then run `brew tap ThugipanSivanesan/tap && brew install --cask dashi`.
-
-The cask installs the `.zip` build and sets `auto_updates true` so Homebrew defers to Sparkle.
+The cask lives in the [tap](https://github.com/ThugipanSivanesan/homebrew-tap). The release
+workflow's `bump-tap` job updates its `version` + `sha256` on each `v*` tag. Users install with
+`brew tap ThugipanSivanesan/tap && brew install --cask dashi`.
 
 ## Automated releases (GitHub Actions)
 
