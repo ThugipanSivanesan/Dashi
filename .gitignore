@@ -27,3 +27,6 @@ secrets/
 
 # macOS
 .DS_Store
+
+# Local working notes (not for upload)
+CODEBASE_NOTES.md
